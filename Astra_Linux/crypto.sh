@@ -82,19 +82,19 @@ log_run() { "$@" 2>&1 | tee -a "$LOG"; return "${PIPESTATUS[0]}"; }
 # Старые версии APT в Astra 1.7 не всегда поддерживают DPkg::Lock::Timeout.
 # Повторяем только при занятой блокировке. Файлы блокировки не удаляем,
 # чужие процессы не останавливаем. Общий предел ожидания: 5 минут.
-apt_retry() {
-    local attempt=1 max_attempts=61 pause=5 rc tmp="$WORK/apt-last.log"
+package_retry() {
+    local attempt=1 max_attempts=61 pause=5 rc tmp="$WORK/pkg-last.log"
     while :; do
-        env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "$@" 2>&1 | tee "$tmp" | tee -a "$LOG"
+        env LC_ALL=C DEBIAN_FRONTEND=noninteractive "$@" 2>&1 | tee "$tmp" | tee -a "$LOG"
         rc=${PIPESTATUS[0]}
         [ "$rc" -eq 0 ] && return 0
-        if ! grep -qiE 'Could not get lock|Unable to acquire (the )?(dpkg frontend )?lock|Unable to lock (the administration directory|directory)|Could not lock|Failed to lock' "$tmp"; then
+        if ! grep -qiE 'Could not get lock|Unable to acquire (the )?(dpkg frontend )?lock|Unable to lock (the administration directory|directory)|Could not lock|Failed to lock|lock is locked by another process|database is locked by another process|locked by another process' "$tmp"; then
             return "$rc"
         fi
         # Нет смысла ждать при ошибке прав доступа или файловой системы.
         if grep -qiE 'Permission denied|Read-only file system|No space left on device' "$tmp"; then return "$rc"; fi
         if [ "$attempt" -ge "$max_attempts" ]; then
-            err "APT занят более 5 минут. Закройте менеджер пакетов или дождитесь завершения обновления."
+            err "Менеджер пакетов занят более 5 минут. Закройте менеджер пакетов или дождитесь завершения обновления."
             if command -v fuser >/dev/null 2>&1; then
                 log_run fuser -v /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock || true
             fi
@@ -106,6 +106,34 @@ apt_retry() {
         sleep "$pause" || return 1
         attempt=$((attempt+1))
     done
+}
+# APT в Astra Linux 1.7/1.8 может потребовать завершить прерванную настройку dpkg.
+# Только при точном сообщении о прерванном dpkg завершаем его штатной командой.
+# Однократная попытка за запуск; никакого принудительного удаления пакетов.
+DPKG_RECOVERY_ATTEMPTED=0
+apt_retry() {
+    local rc=0
+    package_retry apt-get "$@" || rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    [ "$rc" -ne 75 ] || return 75
+    if ! grep -qiE 'dpkg was interrupted' "$WORK/pkg-last.log"; then return "$rc"; fi
+    if [ "$DPKG_RECOVERY_ATTEMPTED" -ne 0 ]; then
+        err "dpkg всё ещё требует завершения настройки. Проверьте журнал: $LOG"; return 70
+    fi
+    DPKG_RECOVERY_ATTEMPTED=1
+    warn "Обнаружена прерванная установка пакетов. Завершаю настройку dpkg; не закрывайте терминал."
+    package_retry dpkg --configure -a || {
+        err "Не удалось завершить настройку dpkg. Проверьте ошибки выше и журнал: $LOG"
+        return 70
+    }
+    ok "Настройка dpkg завершена. Повторяю исходную команду APT."
+    rc=0
+    package_retry apt-get "$@" || rc=$?
+    if [ "$rc" -ne 0 ] && grep -qiE 'dpkg was interrupted' "$WORK/pkg-last.log"; then
+        err "dpkg снова сообщает о прерванной установке. Автоматическое восстановление остановлено."
+        return 70
+    fi
+    return "$rc"
 }
 pkg_installed() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
 trap 'rm -rf "$WORK"' EXIT
@@ -136,8 +164,9 @@ install_os_packages() {
     local pk missing=()
     local rc=0
     apt_retry -o Acquire::Retries=2 update || rc=$?
-    [ "$rc" -ne 75 ] || return 75
+    if [ "$rc" -eq 75 ] || [ "$rc" -eq 70 ]; then return "$rc"; fi
     [ "$rc" -eq 0 ] || warn "Обновление индексов не удалось; попробуем использовать доступные локальные индексы."
+    apt_retry check || { err "База пакетов требует восстановления. Журнал: $LOG"; return 1; }
     for pk in libccid pcscd libpcsclite1 ${1:-}; do pkg_installed "$pk" || missing+=("$pk"); done
     if [ "${#missing[@]}" -gt 0 ]; then
         apt_retry --no-remove -y install "${missing[@]}" || return 1
