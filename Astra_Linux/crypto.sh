@@ -79,6 +79,34 @@ WORK="$(mktemp -d /tmp/crypto-setup.XXXXXX)" || exit 1
 LOG="$(mktemp /var/log/setnet-crypto.XXXXXX.log)" || exit 1
 chmod 600 "$LOG"
 log_run() { "$@" 2>&1 | tee -a "$LOG"; return "${PIPESTATUS[0]}"; }
+# Старые версии APT в Astra 1.7 не всегда поддерживают DPkg::Lock::Timeout.
+# Повторяем только при занятой блокировке. Файлы блокировки не удаляем,
+# чужие процессы не останавливаем. Общий предел ожидания: 5 минут.
+apt_retry() {
+    local attempt=1 max_attempts=61 pause=5 rc tmp="$WORK/apt-last.log"
+    while :; do
+        env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get "$@" 2>&1 | tee "$tmp" | tee -a "$LOG"
+        rc=${PIPESTATUS[0]}
+        [ "$rc" -eq 0 ] && return 0
+        if ! grep -qiE 'Could not get lock|Unable to acquire (the )?(dpkg frontend )?lock|Unable to lock (the administration directory|directory)|Could not lock|Failed to lock' "$tmp"; then
+            return "$rc"
+        fi
+        # Нет смысла ждать при ошибке прав доступа или файловой системы.
+        if grep -qiE 'Permission denied|Read-only file system|No space left on device' "$tmp"; then return "$rc"; fi
+        if [ "$attempt" -ge "$max_attempts" ]; then
+            err "APT занят более 5 минут. Закройте менеджер пакетов или дождитесь завершения обновления."
+            if command -v fuser >/dev/null 2>&1; then
+                log_run fuser -v /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock || true
+            fi
+            return 75
+        fi
+        if [ "$attempt" -eq 1 ] || [ $((attempt % 6)) -eq 0 ]; then
+            warn "Менеджер пакетов занят. Жду освобождения блокировки: $(((attempt-1)*pause)) / 300 сек."
+        fi
+        sleep "$pause" || return 1
+        attempt=$((attempt+1))
+    done
+}
 pkg_installed() { [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" = "install ok installed" ]; }
 trap 'rm -rf "$WORK"' EXIT
 
@@ -106,10 +134,13 @@ pcsc_ready() {
 install_os_packages() {
     step "Проверка репозиториев и пакетов Astra"
     local pk missing=()
-    log_run apt-get -o Acquire::Retries=2 update || warn "Обновление индексов не удалось; попробуем использовать доступные локальные индексы."
+    local rc=0
+    apt_retry -o Acquire::Retries=2 update || rc=$?
+    [ "$rc" -ne 75 ] || return 75
+    [ "$rc" -eq 0 ] || warn "Обновление индексов не удалось; попробуем использовать доступные локальные индексы."
     for pk in libccid pcscd libpcsclite1 ${1:-}; do pkg_installed "$pk" || missing+=("$pk"); done
     if [ "${#missing[@]}" -gt 0 ]; then
-        log_run env DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y -o DPkg::Lock::Timeout=60 install "${missing[@]}" || return 1
+        apt_retry --no-remove -y install "${missing[@]}" || return 1
     fi
     pcsc_ready
 }
@@ -151,7 +182,7 @@ csp_add_missing() {
         warn "Версии КриптоПро различаются ($installed_version / $archive_version); недостающие компоненты требуют архива установленной версии."
         return 1
     fi
-    log_run env DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install "${debs[@]}" || return 1
+    apt_retry --no-remove -y install "${debs[@]}" || return 1
     ok "Доустановлено компонентов: ${#debs[@]} ($(printf '%s\n' "${debs[@]}" | xargs -n1 basename | sed 's/_.*//' | tr '\n' ' '))"
 }
 
@@ -178,7 +209,7 @@ install_csp() {
     if zps_enabled; then
         local k; k="$(ls -1 "$d"/cprocsp-astra-digsig-key_*.deb 2>/dev/null | head -1)"
         if [ -n "$k" ]; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "$k" >> "$WORK/csp-install.log" 2>&1 \
+            apt_retry --no-remove -y install "$k" \
                 && { ok "Ключ ЗПС КриптоПро установлен"; update-initramfs -uk all >/dev/null 2>&1; NEED_REBOOT=1; } \
                 || warn "Ключ ЗПС КриптоПро не установился (см. журнал)"
         fi
@@ -196,7 +227,7 @@ install_csp() {
     fi
     ok "КриптоПро CSP: KC1 (без KC2) + поддержка смарт-карт и токенов + PKCS#11 + графика"
     # Статус browser plug-in проверяется отдельно.
-    log_run apt-get check || return 1
+    apt_retry check || return 1
 }
 
 # ---- лицензия: из license.txt или окошком ----
@@ -256,7 +287,7 @@ install_plugin() {
     mkdir -p "$WORK/cades" && tar -xzf "$arc" -C "$WORK/cades" 2>/dev/null || { warn "Архив плагина не распаковался"; return 1; }
     local debs=(); while IFS= read -r f; do debs+=("$f"); done < <(find "$WORK/cades" -name 'cprocsp-pki-*amd64*.deb' | grep -vi phpcades | sort)
     [ ${#debs[@]} -gt 0 ] || { warn "В архиве плагина нет пакетов deb"; return 1; }
-    log_run env DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y install "${debs[@]}" || return 1
+    apt_retry --no-remove -y install "${debs[@]}" || return 1
     if ! pkg_installed cprocsp-pki-plugin-64 && ! pkg_installed cprocsp-pki-plugin; then err "Плагин не установлен"; return 1; fi
     ok "Плагин установлен (в браузере включите расширение «CryptoPro Extension for CAdES Browser Plug-in»)"
 }
@@ -347,7 +378,7 @@ install_jacarta() {
         debs+=("$f")
     done
     # Не удаляем другие пакеты и не отключаем проверки безопасности APT.
-    log_run env DEBIAN_FRONTEND=noninteractive apt-get --no-remove -y -o DPkg::Lock::Timeout=60 install "${missing[@]}" "${debs[@]}" || {
+    apt_retry --no-remove -y install "${missing[@]}" "${debs[@]}" || {
         err "APT не смог установить JaCarta. Причина выше; журнал: $LOG"; return 1;
     }
     local failed=0
